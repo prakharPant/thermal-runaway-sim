@@ -1,10 +1,13 @@
 mod models;
 
-use crate::models::{BjtProfile, CircuitTopology, HeatSinkProfile, Material, VCE_SAT};
+use crate::models::{BjtProfile, CircuitTopology, HeatSinkProfile, Material};
 use eframe::egui;
+use egui_plot::{Line, Plot, PlotPoints};
 use std::time::Instant;
 
 pub struct ThermalApp {
+    // Control switches
+    pub sim_running: bool,
     // Electrical input parameters
     pub v_ce: f32,         // Collector-Emitter Voltage (V) - determines power drop
     pub v_be: f32,         // Base-Emitter Voltage (V) - controls the exponential curve
@@ -23,9 +26,10 @@ pub struct ThermalApp {
     pub junction_temp: f32,   // Silicon die temperature (°C)
     pub sink_temp: f32,       // Heat-sink body temperature (°C)
     pub accumulator: f32,
-    pub history: Vec<[f64; 2]>,
-    pub node_temperatures: Vec<f32>, // Parallel to thermal_profile.nodes
-    pub start_time: Instant,
+    pub history_temp: Vec<[f64; 2]>,
+    pub history_current: Vec<[f64; 2]>,
+    pub node_temperatures: Vec<f32>,
+    pub start_time: Option<Instant>,
     pub last_update: Instant,
     pub is_destroyed: bool,
 }
@@ -33,6 +37,7 @@ pub struct ThermalApp {
 impl Default for ThermalApp {
     fn default() -> Self {
         Self {
+            sim_running: false,
             circuit_topology: CircuitTopology::RawVoltageSource,
             accumulator: 0.0,
 
@@ -60,20 +65,48 @@ impl Default for ThermalApp {
             junction_temp: 25.0, // Starts at thermal equilibrium with ambient air
             sink_temp: 25.0,
             node_temperatures: vec![25.0; 4],
-            history: Vec::new(),
-            start_time: Instant::now(),
+            history_temp: Vec::new(),
+            history_current: Vec::new(),
+            start_time: None,
             last_update: Instant::now(),
             is_destroyed: false,
         }
     }
 }
 
+impl ThermalApp {
+    fn reset_simulation(&mut self) {
+        self.junction_temp = self.ambient_temp;
+        self.sink_temp = self.ambient_temp;
+        self.node_temperatures = vec![self.ambient_temp; 4];
+        self.current_dynamic = 0.0;
+        self.history_temp.clear();
+        self.history_current.clear();
+        self.is_destroyed = false;
+        self.accumulator = 0.0;
+        if self.sim_running {
+            self.start_time = Some(Instant::now());
+        } else {
+            self.start_time = None;
+        }
+    }
+}
+
 impl eframe::App for ThermalApp {
-    // Optional but highly recommended: Put your physics updates in the dedicated logic step
+    // Physics updates in the dedicated logic step
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let frame_dt = self.last_update.elapsed().as_secs_f32();
         self.last_update = Instant::now();
 
+        // If the simulation isn't running or the device is fried, halt physics execution
+        if !self.sim_running || self.is_destroyed {
+            return;
+        }
+
+        // Initialize start timer if it hasn't caught a timestamp yet
+        if self.start_time.is_none() {
+            self.start_time = Some(Instant::now());
+        }
         // Cap frame_dt to prevent "spiral of death" during severe lag spikes
         let frame_dt = frame_dt.min(0.25);
         self.accumulator += frame_dt;
@@ -117,10 +150,10 @@ impl eframe::App for ThermalApp {
                         // Load resistor reduces V_CE: V_CE = V_CC - (I_C * R_Load)
                         let calculated_v_ce = self.v_ce - (i_c * r_load);
 
-                        if calculated_v_ce <= VCE_SAT {
+                        if calculated_v_ce <= crate::models::VCE_SAT {
                             // Hard saturation limit reached
-                            i_c = (self.v_ce - VCE_SAT).max(0.0) / r_load;
-                            VCE_SAT
+                            i_c = (self.v_ce - crate::models::VCE_SAT).max(0.0) / r_load;
+                            crate::models::VCE_SAT
                         } else {
                             calculated_v_ce
                         }
@@ -145,7 +178,7 @@ impl eframe::App for ThermalApp {
                 let power_in = active_voltage_drop * self.current_dynamic;
                 let n = self.thermal_profile.nodes.len();
 
-                // 2. Allocate space to store the heat flow differentials for this step
+                // Allocate space to store the heat flow differentials for this step
                 let mut net_heat_flow = vec![0.0f32; n];
 
                 // Node 0 receives direct electrical power input
@@ -178,7 +211,7 @@ impl eframe::App for ThermalApp {
                         let c_th_sink =
                             self.heat_sink.mass_grams * self.heat_sink.material.specific_heat();
 
-                        // Update the discrete heatsink state using your fixed 1ms step (dt)
+                        // Update the discrete heatsink state using fixed 1ms step (dt)
                         self.sink_temp += ((heat_flow - heat_flow_to_ambient) / c_th_sink) * dt;
                     }
                 }
@@ -188,11 +221,12 @@ impl eframe::App for ThermalApp {
                     let c_th = self.thermal_profile.nodes[j].c_th;
                     self.node_temperatures[j] += (net_heat_flow[j] / c_th) * dt;
                 }
-
+                self.junction_temp = self.node_temperatures[0];
                 // 5. Check structural destruction limit using Node 0 (Silicon Core)
                 if self.node_temperatures[0] >= bjt.max_temp_c || self.current_dynamic.is_infinite()
                 {
                     self.is_destroyed = true;
+                    self.sim_running = false;
                     break;
                 }
             }
@@ -200,10 +234,16 @@ impl eframe::App for ThermalApp {
 
         // Capture graphical points outside the while loop or sample periodically to avoid bloat
         if !self.is_destroyed {
-            let time_elapsed = self.start_time.elapsed().as_secs_f64();
+            let time_elapsed = self.start_time.map_or(0.0, |t| t.elapsed().as_secs_f64());
             // Limit history data growth
-            if self.history.len() < 5000 {
-                self.history.push([time_elapsed, self.junction_temp as f64]);
+            if self.history_temp.len() < 10000 {
+                self.history_temp
+                    .push([time_elapsed, self.junction_temp as f64]);
+                self.history_current
+                    .push([self.v_be as f64, self.current_dynamic as f64]);
+                // For the second graph to plot current vs time uncomment the below code.
+                // self.history_current
+                //     .push([time_elapsed, self.current_dynamic as f64]);
             }
         }
 
@@ -214,36 +254,242 @@ impl eframe::App for ThermalApp {
     // This handles strictly drawing into the provided UI zone
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         ui.heading("Transistor Heat-Sink & Thermal Runaway Simulator");
+        ui.separator();
 
-        // Example UI components using the modern mutable UI reference
+        // SIMULATION SWITCH CONTROL PANEL
         ui.horizontal(|ui| {
-            ui.label(format!("Junction Temp: {:.2}°C", self.junction_temp));
-            if self.is_destroyed {
-                ui.colored_label(egui::Color32::RED, "💥 DESTROYED!");
+            if self.sim_running {
+                if ui.button("⏸ Pause Sim").clicked() {
+                    self.sim_running = false;
+                }
             } else {
-                ui.colored_label(egui::Color32::GREEN, "NORMAL OPERATIONAL TIER");
+                let btn_text = if self.is_destroyed {
+                    "🔄 Reset & Restart"
+                } else {
+                    "▶ Start Sim"
+                };
+                if ui.button(btn_text).clicked() {
+                    if self.is_destroyed {
+                        self.reset_simulation();
+                    }
+                    self.sim_running = true;
+                    self.last_update = Instant::now();
+                }
+            }
+
+            if ui.button("⏹ Reset").clicked() {
+                self.reset_simulation();
+            }
+
+            ui.separator();
+            ui.label(format!("Junction Temp: {:.2}°C", self.junction_temp));
+            ui.label(format!("Collector Current: {:.3} A", self.current_dynamic));
+
+            if self.is_destroyed {
+                ui.colored_label(egui::Color32::RED, "💥 TRANSISTOR DESTROYED");
+            } else if self.sim_running {
+                ui.colored_label(egui::Color32::GREEN, "⚡ RUNNING");
+            } else {
+                ui.colored_label(egui::Color32::YELLOW, "⏸ IDLE");
             }
         });
 
-        ui.group(|ui| {
-            ui.label("Select Circuit Design Profile:");
-            ui.radio_value(
-                &mut self.circuit_topology,
-                CircuitTopology::RawVoltageSource,
-                "Direct Unregulated Drive",
-            );
-            ui.radio_value(
-                &mut self.circuit_topology,
-                CircuitTopology::CollectorLoad { r_load: 10.0 },
-                "Collector Load Resistor (10 Ω)",
-            );
-            ui.radio_value(
-                &mut self.circuit_topology,
-                CircuitTopology::EmitterBallast { r_emitter: 1.0 },
-                "Emitter Ballast Stabilizer (1 Ω)",
-            );
-        });
+        ui.separator();
 
+        // Two-Column Layout (Config on Left, Plots on Right)
+        egui::ScrollArea::vertical()
+            .auto_shrink([false; 2]) // Keeps it filling the window space comfortably
+            .show(ui, |ui| {
+                ui.columns(2, |columns| {
+                    let left = &mut columns[0];
+
+                    left.heading("Device Configuration Parameters");
+                    left.checkbox(
+                        &mut self.is_custom_mode,
+                        "Enable Custom Transistor Override",
+                    );
+
+                    if !self.is_custom_mode {
+                        left.label("Active Profile: Standard Silicon 2N3055 Power BJT");
+                        left.label(format!(
+                            "• Fixed Rth_jc: {} °C/W",
+                            self.selected_bjt.r_th_jc
+                        ));
+                        left.label(format!(
+                            "• Max Junction Temp: {} °C",
+                            self.selected_bjt.max_temp_c
+                        ));
+                    } else {
+                        left.group(|ui| {
+                            ui.label("🔧 Custom Transistor Settings:");
+                            ui.horizontal(|ui| {
+                                ui.label("Rth Junction-Case (°C/W):");
+                                ui.add(egui::Slider::new(&mut self.custom_bjt.r_th_jc, 0.1..=5.0));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Max Safe Temp Limit (°C):");
+                                ui.add(egui::Slider::new(
+                                    &mut self.custom_bjt.max_temp_c,
+                                    75.0..=300.0,
+                                ));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Nominal Saturation Current Is0 (A):");
+                                let mut val_exp = self.custom_bjt.is0.log10();
+                                if ui
+                                    .add(egui::Slider::new(&mut val_exp, -15.0..=-9.0).text("10^x"))
+                                    .changed()
+                                {
+                                    self.custom_bjt.is0 = 10.0f64.powf(val_exp);
+                                }
+                            });
+                        });
+                    }
+
+                    left.group(|ui| {
+                        ui.label("🔌 Input Electrical Stimulus Drives:");
+                        ui.horizontal(|ui| {
+                            ui.label("V_CE Rail (Volts):");
+                            ui.add(egui::Slider::new(&mut self.v_ce, 1.0..=50.0));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Base Drive V_BE (Volts):");
+                            ui.add(egui::Slider::new(&mut self.v_be, 0.4..=0.9));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Ambient Temperature (°C):");
+                            if ui
+                                .add(egui::Slider::new(&mut self.ambient_temp, 0.0..=100.0))
+                                .changed()
+                                && !self.sim_running
+                                && self.history_temp.is_empty()
+                            {
+                                self.junction_temp = self.ambient_temp;
+                                self.sink_temp = self.ambient_temp;
+                                self.node_temperatures = vec![self.ambient_temp; 4];
+                            }
+                        });
+                    });
+
+                    left.group(|ui| {
+                        ui.label("Circuit Topology Architecture Feedback:");
+                        ui.radio_value(
+                            &mut self.circuit_topology,
+                            CircuitTopology::RawVoltageSource,
+                            "Direct Driven (Unregulated)",
+                        );
+
+                        let rl = match self.circuit_topology {
+                            CircuitTopology::CollectorLoad { r_load } => r_load,
+                            _ => 10.0,
+                        };
+                        if ui
+                            .radio_value(
+                                &mut self.circuit_topology,
+                                CircuitTopology::CollectorLoad { r_load: rl },
+                                "Collector Resistive Load",
+                            )
+                            .clicked()
+                        {
+                            self.circuit_topology = CircuitTopology::CollectorLoad { r_load: rl };
+                        }
+                        if let CircuitTopology::CollectorLoad { r_load } =
+                            &mut self.circuit_topology
+                        {
+                            ui.add(egui::Slider::new(r_load, 0.5..=100.0).text("R_Load (Ω)"));
+                        }
+
+                        let re = match self.circuit_topology {
+                            CircuitTopology::EmitterBallast { r_emitter } => r_emitter,
+                            _ => 1.0,
+                        };
+                        if ui
+                            .radio_value(
+                                &mut self.circuit_topology,
+                                CircuitTopology::EmitterBallast { r_emitter: re },
+                                "Emitter Degradation Ballast",
+                            )
+                            .clicked()
+                        {
+                            self.circuit_topology =
+                                CircuitTopology::EmitterBallast { r_emitter: re };
+                        }
+                        if let CircuitTopology::EmitterBallast { r_emitter } =
+                            &mut self.circuit_topology
+                        {
+                            ui.add(egui::Slider::new(r_emitter, 0.1..=10.0).text("R_Emitter (Ω)"));
+                        }
+                    });
+
+                    // DATASHEET GRAPHS (Right Column)
+                    let right = &mut columns[1];
+                    right.heading("Datasheet Engineering Graphs");
+
+                    let max_temp = if self.is_custom_mode {
+                        self.custom_bjt.max_temp_c
+                    } else {
+                        self.selected_bjt.max_temp_c
+                    };
+
+                    right.label("Junction Temperature Transient Curve vs. Time");
+                    let temp_points: PlotPoints =
+                        self.history_temp.iter().map(|&p| [p[0], p[1]]).collect();
+                    let temp_line = Line::new("T_Junction", temp_points)
+                        .color(egui::Color32::LIGHT_RED)
+                        .name("T_Junction");
+
+                    Plot::new("temp_plot")
+                        .view_aspect(1.5)
+                        .include_x(0.0) // Start time
+                        .include_x(self.history_temp.last().map(|p| p[0]).unwrap_or(10.0)) // End time
+                        .include_y(self.ambient_temp as f64)
+                        .include_y((max_temp + 40.0) as f64)
+                        .x_axis_label("Time elapsed (Seconds)")
+                        .y_axis_label("Junction Temperature (°C)")
+                        .show(right, |plot_ui| {
+                            plot_ui.line(temp_line);
+                        });
+
+                    right.separator();
+
+                    right.label("Datasheet Transfer Characteristic: IC vs. VBE");
+                    let current_points: PlotPoints =
+                        self.history_current.iter().map(|&p| [p[0], p[1]]).collect();
+                    let current_line = Line::new("I_C (Dynamic)", current_points)
+                        .color(egui::Color32::from_rgb(0, 255, 200)) // Sharp datasheet cyan/teal color
+                        .width(2.5)
+                        .name("I_C (Dynamic)");
+
+                    Plot::new("datasheet_current_plot")
+                        .view_aspect(1.5)
+                        .include_x(0.4) // Silicon turn-on lower floor
+                        .include_x(0.9) // Silicon max normal VBE drive
+                        .include_y(0.0)
+                        .include_y(10.0) // Scale to a realistic power BJT current deck
+                        .x_axis_label("Base-Emitter Voltage V_BE (Volts)")
+                        .y_axis_label("Collector Current I_C (Amperes)")
+                        .show(right, |plot_ui| {
+                            plot_ui.line(current_line);
+                        });
+                    // Below code is for displaying the current vs time plot from the commented out code in the logic function.
+                    // right.label("Dynamic Collector Current Output Profile");
+                    // let current_points: PlotPoints =
+                    //     self.history_current.iter().map(|&p| [p[0], p[1]]).collect();
+                    // let current_line = Line::new("I_Collector", current_points)
+                    //     .color(egui::Color32::LIGHT_BLUE)
+                    //     .name("I_Collector");
+
+                    // Plot::new("current_plot")
+                    //     .view_aspect(1.5)
+                    //     .include_y(0.0)
+                    //     .include_y(5.0)
+                    //     .x_axis_label("Time elapsed (Seconds)")
+                    //     .y_axis_label("Collector Current I_C (Amperes)")
+                    //     .show(right, |plot_ui| {
+                    //         plot_ui.line(current_line);
+                    //     });
+                });
+            });
         // Display ASCII schematic architecture configuration block to show the circuit layout
         ui.collapsing("View Circuit Schematic", |ui| {
                 ui.monospace(match self.circuit_topology {
